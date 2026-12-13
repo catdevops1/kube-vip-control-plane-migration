@@ -103,7 +103,7 @@ flowchart LR
 | | Before | After |
 |---|---|---|
 | API endpoint | `master-node`'s own IP | **VIP** with kube-vip leader election |
-| Control plane | `master-node`: consumer hardware, single USB NIC | `master-borg`: dedicated node, onboard GbE, NVMe |
+| Control plane | `master-node`: consumer hardware | `master-borg`: dedicated node, onboard GbE, NVMe |
 | Application downtime | — | **zero** |
 | etcd database | 396 MB (90% free pages after the member sync) | **16 MB** after defrag |
 | Vault Kubernetes auth | hard-coded node IP | `kubernetes.default.svc` |
@@ -139,6 +139,52 @@ scripts/
   preflight-checks.sh              read-only checks: VIP, endpoints, nodes, flannel routes, etcd
   verify-etcd.sh                   etcd member list / status / health across all members
 ```
+
+### Running the checks
+
+Run on a control-plane node before each step and after the last one. The script is read-only, and its exit code is the number of failed checks.
+
+```bash
+VIP=<VIP> IFACE=<interface> ./scripts/preflight-checks.sh
+```
+
+Output on the finished cluster (one node cordoned for maintenance):
+
+```
+== API through the VIP
+  OK    https://<VIP>:6443/version (TLS verified against the cluster CA)
+
+== Endpoints point at the VIP
+  OK    kubectl (current context) = https://<VIP>:6443
+  OK    kubeadm-config controlPlaneEndpoint = <VIP>:6443
+  OK    kube-public/cluster-info = https://<VIP>:6443
+  OK    kube-proxy ConfigMap = https://<VIP>:6443
+  WARN  worker kubelet.conf files are on the nodes: sudo grep server /etc/kubernetes/kubelet.conf
+
+== kube-vip leadership
+  OK    lease plndr-cp-lock held by master-borg
+  OK    VIP is on <interface> (this node is leader)
+
+== Nodes
+  OK    all nodes Ready
+        master-borg    Ready
+        node01         Ready
+        node02         Ready
+        node03         Ready,SchedulingDisabled
+        node04         Ready
+
+== Pod network (flannel routes on this node)
+  OK    4 routes via flannel.1 (nodes - 1)
+
+== etcd
+  OK    all members healthy
+
+== Summary
+  OK    all checks passed
+exit code: 0
+```
+
+The `WARN` is expected: each worker keeps its own `kubelet.conf`, so check those on the workers themselves.
 
 ## Next
 
