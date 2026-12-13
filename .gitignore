@@ -1,0 +1,35 @@
+# Logs
+*.log
+logs/
+tmp/
+
+# Backup files
+*.bak
+*.backup
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Test files
+test-output/
+diagnostics.txt
+
+# Sensitive data
+*.key
+*.pem
+*.crt
+kubeconfig
+admin.conf
+
+# Build artifacts
+dist/
+build/

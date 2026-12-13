@@ -1,0 +1,41 @@
+# Used ONLY to regenerate the apiserver certificate with the VIP in its SANs, and to
+# upload controlPlaneEndpoint into the kubeadm-config ConfigMap of a RUNNING cluster:
+#
+#   sudo kubeadm init phase certs apiserver --config kubeadm-vip-config.yaml   # after moving the old apiserver.crt/key aside
+#   sudo kubeadm init phase upload-config kubeadm --config kubeadm-vip-config.yaml
+#
+# Build the ClusterConfiguration from YOUR current one:
+#   kubectl -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}'
+# and add only `controlPlaneEndpoint` and `apiServer.certSANs`. Everything else (networking,
+# versions, cert validity) must stay identical. A missing podSubnet here would be uploaded too.
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: <OLD_CP_IP>          # keeps the node IP in the regenerated cert
+  bindPort: 6443
+nodeRegistration:
+  name: <OLD_CP_NAME>                    # keeps the hostname SAN
+  criSocket: unix:///var/run/containerd/containerd.sock
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.36.5
+clusterName: kubernetes
+controlPlaneEndpoint: "<VIP>:6443"       # NEW
+certificatesDir: /etc/kubernetes/pki
+imageRepository: registry.k8s.io
+caCertificateValidityPeriod: 87600h0m0s
+certificateValidityPeriod: 8760h0m0s
+encryptionAlgorithm: RSA-2048
+apiServer:
+  certSANs:                              # NEW (the kubernetes.* names and the service IP are added automatically)
+  - "<VIP>"
+  - "<OLD_CP_IP>"
+  - "<OLD_CP_NAME>"
+etcd:
+  local:
+    dataDir: /var/lib/etcd
+networking:
+  dnsDomain: cluster.local
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/12
