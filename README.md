@@ -1,49 +1,63 @@
-# Adding kube-vip to a Running kubeadm Cluster — Then Replacing Its Only Control Plane With Zero Downtime
+# Adding kube-vip to a running kubeadm cluster, then replacing its only control plane with zero downtime
 
-My bare-metal Kubernetes cluster was built with kubeadm **without a `controlPlaneEndpoint`**: every kubelet, kube-proxy and kubeconfig talked directly to the single control-plane node, `master-node`, by its own IP.
+When I built my bare-metal Kubernetes cluster with kubeadm, I skipped one line:
 
-This repo documents two things I did on the **live** cluster:
+```yaml
+controlPlaneEndpoint: "<VIP>:6443"
+```
 
-1. **Part 1 — Integrating kube-vip:** putting a virtual IP in front of the API server and moving every client onto it, with no restarts and no downtime
-2. **Part 2 — Replacing the control plane:** using that VIP to join a new control plane (`master-borg`), hand over, and retire `master-node`, with zero application downtime
+Without it, every kubelet, kube-proxy and kubeconfig talked straight to my only control-plane node, `master-node`, by its own IP.
 
-> **Cluster:** kubeadm v1.36 · Flannel (VXLAN) · Longhorn · ArgoCD · HashiCorp Vault + External Secrets · CloudNativePG · MetalLB · Envoy Gateway · Cloudflare Tunnel
+Then I had to replace that machine. Its disk was wearing out, and I didn't want my control plane running on it any longer. I also wanted the cluster to be able to grow to more control planes later, for HA. With every client hard-wired to one node's IP, neither was possible without taking things down.
+
+That line should have been there from the day I started building the cluster. I didn't set it, so I fixed it now, on the live cluster, without downtime. This repo is how I did it, including the parts that went wrong.
+
+The work happened in two parts:
+
+1. **Integrating kube-vip.** I put a virtual IP in front of the API server and moved every client over to it.
+2. **Replacing the control plane.** With the VIP in place, I joined a new control plane (`master-borg`), handed everything over to it, and retired `master-node`.
+
+No application went down during either part.
+
+> Cluster: kubeadm v1.36 · Flannel (VXLAN) · Longhorn · ArgoCD · HashiCorp Vault + External Secrets · CloudNativePG · MetalLB · Envoy Gateway · Cloudflare Tunnel
 
 ---
 
 ## Why kube-vip
 
-Without a stable API endpoint, the control-plane node **is** the endpoint. That means:
+Without a stable endpoint, the control-plane node *is* the endpoint. In practice that meant:
 
-- you can't add a second control plane for HA (`kubeadm join --control-plane` refuses without `controlPlaneEndpoint`)
-- you can't replace the node without every client losing the API server
-- the only way out is a backup restore onto a machine with **the same hostname and IP**, which means downtime and a risky cutover
+- I couldn't add a second control plane. `kubeadm join --control-plane` refuses to run without `controlPlaneEndpoint`.
+- I couldn't replace the node without every client losing the API server.
+- The only way out was restoring a backup onto a new machine with the same hostname and IP. That means downtime and a nervous cutover.
 
-**kube-vip** solves this from inside the cluster: a small static pod on each control-plane node, with leader election through a Kubernetes Lease. The leader announces the VIP on the LAN over ARP. If the leader goes away, another control plane takes the lease and the VIP within seconds.
+kube-vip fixes this from inside the cluster. It runs as a small static pod on each control-plane node, and they elect a leader through a Kubernetes Lease. The leader answers for the VIP on the LAN over ARP. If it goes away, another control plane takes over the VIP within seconds.
 
-| Option for a stable endpoint | Verdict |
+These are the options I looked at:
+
+| Option | Why I did or didn't pick it |
 |---|---|
-| DNS name in `/etc/hosts` on every node | a pointer only; no failover; must be edited everywhere on every change |
-| External load balancer (HAProxy + keepalived) | extra machines and services to run in a homelab |
-| **kube-vip (static pod, ARP, control-plane mode)** ✅ | runs on the control planes themselves; leader election; no extra hardware |
+| A DNS name in `/etc/hosts` on every node | Just a pointer, no failover, and I'd have to edit every node on every change |
+| An external load balancer (HAProxy + keepalived) | Works well, but means extra machines and services to run just for the API endpoint |
+| kube-vip (static pod, ARP, control-plane mode) | Runs on the control planes themselves, with leader election and no extra hardware. This is what I went with |
 
-kube-vip runs in **control-plane mode only** (`cp_enable: true`, no `svc_enable`), because MetalLB already handles `LoadBalancer` Services.
+I run kube-vip in control-plane mode only (`cp_enable: true`, no `svc_enable`), because MetalLB already handles `LoadBalancer` Services.
 
 ---
 
-## Part 1 — Integrating kube-vip into the running cluster
+## Part 1: integrating kube-vip into the running cluster
 
 Full commands: [`docs/01-kube-vip-integration.md`](docs/01-kube-vip-integration.md)
 
-| Step | What | Impact |
+| Step | What I did | Impact |
 |---|---|---|
-| 1. Static pod | kube-vip manifest in `/etc/kubernetes/manifests/` on `master-node`. The leader adds the VIP to the NIC. The apiserver already listens on `*:6443`, so it answers on the VIP immediately | none: nothing uses the VIP yet |
-| 2. Certificate | Regenerate **only** `apiserver.crt` with the VIP added to its SANs (same CA, all existing SANs kept). The apiserver **hot-reloaded** it, no restart | none |
-| 3. Cluster config | `controlPlaneEndpoint: <VIP>:6443` in `kubeadm-config`; `kube-public/cluster-info` points at the VIP so new joins discover it | none |
-| 4. Move the clients | Worker kubelets one node at a time, the kube-proxy ConfigMap (rolling restart), kubeconfigs. Each verified with `ss`: the TCP connection really goes to the VIP | none |
-| 5. Hidden dependencies | Vault's Kubernetes auth had the node IP hard-coded → switched to `kubernetes.default.svc` | none |
+| 1. Static pod | Put the kube-vip manifest in `/etc/kubernetes/manifests/` on `master-node`. The apiserver already listens on `*:6443`, so it answered on the VIP right away | None, nothing used the VIP yet |
+| 2. Certificate | Regenerated only `apiserver.crt`, adding the VIP to its SANs and keeping the same CA and all existing SANs. The apiserver picked up the new cert without a restart | None |
+| 3. Cluster config | Set `controlPlaneEndpoint: <VIP>:6443` in `kubeadm-config`, and pointed `kube-public/cluster-info` at the VIP so new nodes find it when they join | None |
+| 4. Move the clients | Worker kubelets one node at a time, then the kube-proxy ConfigMap with a rolling restart, then the kubeconfigs. I checked each one with `ss` to make sure the connection really went to the VIP | None |
+| 5. Hidden dependencies | Vault's Kubernetes auth had the node IP hard-coded. I switched it to `kubernetes.default.svc` | None |
 
-After Part 1 the cluster looked exactly the same from the outside, except that **nothing depended on `master-node`'s IP anymore**.
+After Part 1 the cluster looked exactly the same from the outside. The difference was that nothing depended on `master-node`'s IP anymore.
 
 ```mermaid
 flowchart LR
@@ -62,18 +76,18 @@ flowchart LR
 
 ---
 
-## Part 2 — Replacing the control plane through the VIP
+## Part 2: replacing the control plane through the VIP
 
 Full commands: [`docs/02-control-plane-replacement.md`](docs/02-control-plane-replacement.md)
 
-| Step | What | Impact |
+| Step | What I did | Impact |
 |---|---|---|
-| 1. Join | `kubeadm join <VIP>:6443 --control-plane` on `master-borg`. etcd goes from 1 to 2 members (learner sync, then promotion) | none |
-| 2. kube-vip standby | Same manifest on `master-borg`. It sees `master-node` holding the lease and waits | none |
-| 3. etcd leader | `etcdctl move-leader` → `master-borg`, so removing the old member later triggers no election | none |
-| 4. VIP handover | Move `master-node`'s kube-vip manifest out → the lease and the VIP pass to `master-borg`; gratuitous ARP updates the LAN | a few seconds of API failover |
-| 5. Retire | Drain `master-node`, `kubeadm reset` (removes its etcd member), delete the node | none |
-| 6. Backups | etcd/PKI, Vault and database backups now run on `master-borg` | none |
+| 1. Join | Ran `kubeadm join <VIP>:6443 --control-plane` on `master-borg`. etcd went from 1 to 2 members (it syncs as a learner first, then gets promoted) | None |
+| 2. kube-vip standby | Same manifest on `master-borg`. It saw `master-node` holding the lease and waited | None |
+| 3. etcd leader | Moved etcd leadership to `master-borg` with `etcdctl move-leader`, so removing the old member later wouldn't trigger an election | None |
+| 4. VIP handover | Moved `master-node`'s kube-vip manifest out. The lease and the VIP passed to `master-borg`, and gratuitous ARP told the rest of the LAN | A few seconds of API failover |
+| 5. Retire | Drained `master-node`, ran `kubeadm reset` (which also removes its etcd member), deleted the node | None |
+| 6. Backups | Moved the etcd/PKI, Vault and database backup jobs to `master-borg` | None |
 
 ```mermaid
 flowchart LR
@@ -84,17 +98,17 @@ flowchart LR
   VA[Vault k8s auth] --> S[kubernetes.default.svc] --> B
 ```
 
-**Why not just restore a backup onto the new node?** It works (I had tested an etcd snapshot restore), but it means control-plane downtime, a same-hostname/same-IP cutover where the old node must never come back on the network, and ending up with the same single hard-coded endpoint. The VIP approach had **zero downtime**, a **rollback for every step**, and it leaves the cluster one `kubeadm join` away from HA. The restore stays as the disaster-recovery plan.
+**Why not just restore a backup onto the new node?** I could have. I'd tested an etcd snapshot restore and it works. But it means control-plane downtime, a cutover where the new node takes the old one's hostname and IP (and the old one must never come back on the network), and at the end I'd still have the same single hard-coded endpoint. The VIP route had no downtime, I could roll back every step, and it leaves the cluster one `kubeadm join` away from HA. The restore is still my disaster-recovery plan.
 
 ---
 
-## What went wrong (and how it was caught)
+## What went wrong
 
-**The new node first joined as a worker.** `kubeadm token create --print-join-command` prints a *worker* join. I ran it without adding `--control-plane --certificate-key`. The output had no `[certs]`, `[control-plane]` or `[etcd]` phases, so I caught it immediately, cordoned and drained the node, deleted it, ran `kubeadm reset`, and joined again correctly. etcd was never touched.
+**I added the new node as a worker by mistake.** I ran the command printed by `kubeadm token create --print-join-command` as it was, without checking the documentation first. That command is a *worker* join. A control plane also needs `--control-plane --certificate-key`, and the kubeadm docs say so clearly. The output had no `[certs]`, `[control-plane]` or `[etcd]` phases, so I noticed straight away. I cordoned and drained the node, deleted it, ran `kubeadm reset`, and joined again properly. etcd was never touched.
 
-**An 11-hour pod-network partition, found during Part 1.** A brief link loss on `master-node`'s only NIC left Flannel with its VXLAN device recreated but **no routes and no FDB entries**, and it never retried. Every health signal stayed green, while DNS, Vault and ArgoCD showed intermittent timeouts. Pinging **pod IPs** across nodes found it. Write-up: [`docs/incident-flannel-route-loss.md`](docs/incident-flannel-route-loss.md).
+**An 11-hour pod-network partition, found during Part 1.** `master-node`'s only network link dropped for a moment. Flannel recreated its VXLAN device but without routes or FDB entries, and it never tried again. Every health check stayed green, while DNS, Vault and ArgoCD had random timeouts. I only found it by pinging pod IPs across nodes. The write-up is in [`docs/incident-flannel-route-loss.md`](docs/incident-flannel-route-loss.md).
 
-**Backups that quietly degraded.** The NFS backup share hadn't remounted after a reboot, and on the new node the backup script couldn't find `etcdutl`, so it fell back to a size-only check. Fixed with `x-systemd.automount` and the etcd tools installed on the host.
+**Backups that quietly got worse.** The NFS backup share didn't remount after a reboot. And on the new node, the backup script couldn't find `etcdutl`, so it fell back to only checking the file size. I fixed both with `x-systemd.automount` and by installing the etcd tools on the host.
 
 ---
 
@@ -102,28 +116,28 @@ flowchart LR
 
 | | Before | After |
 |---|---|---|
-| API endpoint | `master-node`'s own IP | **VIP** with kube-vip leader election |
-| Control plane | `master-node`: consumer hardware | `master-borg`: dedicated node, onboard GbE, NVMe |
-| Application downtime | — | **zero** |
-| etcd database | 396 MB (90% free pages after the member sync) | **16 MB** after defrag |
-| Vault Kubernetes auth | hard-coded node IP | `kubernetes.default.svc` |
-| Path to HA | rebuild the cluster | `kubeadm join --control-plane` × 2 |
+| API endpoint | `master-node`'s own IP | A VIP with kube-vip leader election |
+| Control plane | `master-node`, consumer hardware | `master-borg`, a dedicated node with onboard GbE and NVMe |
+| Application downtime | | Zero |
+| etcd database | 396 MB (90% free pages after the member sync) | 16 MB after a defrag |
+| Vault Kubernetes auth | Hard-coded node IP | `kubernetes.default.svc` |
+| Path to HA | Blocked, `kubeadm join --control-plane` needs a stable endpoint | `kubeadm join --control-plane`, twice |
 
 ---
 
 ## Lessons learned
 
-The full list is in [`docs/lessons-learned.md`](docs/lessons-learned.md). The ones I'd tell anyone:
+The full list is in [`docs/lessons-learned.md`](docs/lessons-learned.md). These are the ones I'd tell anyone:
 
-1. **Set `controlPlaneEndpoint` on day one**, even with a single control plane.
-2. **You can add one later.** VIP → cert SANs → kubeadm-config → cluster-info → move the clients, all on a live cluster.
-3. **`--print-join-command` prints a worker join.** Control planes need `--control-plane --certificate-key`.
-4. **Two etcd members have less fault tolerance than one.** Keep that window short.
-5. **"Running" is liveness, not function.** Test the data path.
+1. **Set `controlPlaneEndpoint` on day one**, even if you only have one control plane.
+2. **If you didn't, you can still add it later**, on a live cluster: VIP, then cert SANs, then kubeadm-config, then cluster-info, then move the clients.
+3. **Read the docs before running a command you haven't used before.** `--print-join-command` prints a worker join; a control plane needs `--control-plane --certificate-key`.
+4. **Two etcd members tolerate zero failures, the same as one**, but now there are two machines that can fail. Keep that window short.
+5. **"Running" doesn't mean "working".** Test the actual data path.
 
 ---
 
-## Repository contents
+## What's in this repo
 
 ```
 docs/
@@ -142,13 +156,13 @@ scripts/
 
 ### Running the checks
 
-Run on a control-plane node before each step and after the last one. The script is read-only, and its exit code is the number of failed checks.
+I ran this on a control-plane node before each step and once more at the end. It only reads, never changes anything, and its exit code is the number of failed checks.
 
 ```bash
 VIP=<VIP> IFACE=<interface> ./scripts/preflight-checks.sh
 ```
 
-Output on the finished cluster (one node cordoned for maintenance):
+This is the output from the finished cluster (one node was cordoned for maintenance at the time):
 
 ```
 == API through the VIP
@@ -184,13 +198,7 @@ Output on the finished cluster (one node cordoned for maintenance):
 exit code: 0
 ```
 
-The `WARN` is expected: each worker keeps its own `kubelet.conf`, so check those on the workers themselves.
-
-## Next
-
-- Two more control planes behind the same VIP for real HA
-- Ansible for node configuration (consistent containerd, kernel and `pause` versions)
-- Monitoring for cross-node pod reachability, not just pod liveness
+The `WARN` is expected. Each worker keeps its own `kubelet.conf`, so you have to check those on the workers.
 
 ---
 
