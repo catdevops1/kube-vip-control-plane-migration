@@ -125,9 +125,9 @@ flowchart LR
 
 ---
 
-## Lessons learned
+## Technical notes
 
-The full list is in [`docs/lessons-learned.md`](docs/lessons-learned.md). These are the ones I'd tell anyone:
+More detail is in [`docs/technical-notes.md`](docs/technical-notes.md).
 
 1. **Set `controlPlaneEndpoint` on day one**, even if you only have one control plane.
 2. **If you didn't, you can still add it later**, on a live cluster: VIP, then cert SANs, then kubeadm-config, then cluster-info, then move the clients.
@@ -144,7 +144,7 @@ docs/
   01-kube-vip-integration.md       Part 1: VIP, cert SANs, controlPlaneEndpoint, moving the clients
   02-control-plane-replacement.md  Part 2: join, handover, retire, backups
   rollback.md                      how to undo each step
-  lessons-learned.md
+  technical-notes.md
   incident-flannel-route-loss.md   the 11-hour partition found during Part 1
 manifests/
   kube-vip.yaml.tmpl               kube-vip static pod (render with envsubst)

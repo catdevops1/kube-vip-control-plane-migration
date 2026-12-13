@@ -1,4 +1,4 @@
-# Incident — control plane cut off from the pod network for 11 hours, with every check green
+# Incident — control plane cut off from the pod network, with every check green
 
 Found while preparing Part 1. It's a good example of why **liveness checks aren't functional checks**.
 
@@ -54,7 +54,7 @@ flanneld recreates the device and reprograms the routes and FDB at startup. It r
 - Don't run CoreDNS on a single fragile node; spread replicas with `topologySpreadConstraints`
 - Control planes on hardware with a reliable, preferably redundant, NIC (one reason for Part 2)
 
-## Lessons
+## Notes
 
 - **`Running`, `Ready` and a green dashboard are liveness signals.** None of them tested whether packets actually flowed between pods.
 - **"Random timeouts in unrelated systems" often means DNS.** Check where the DNS replicas run and whether they're reachable.

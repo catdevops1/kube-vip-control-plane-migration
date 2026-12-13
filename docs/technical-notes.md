@@ -1,4 +1,4 @@
-# Lessons learned
+# Technical notes
 
 1. **Set `controlPlaneEndpoint` on day one**, even with a single control plane: a DNS name or a VIP. Without it, every kubelet, kube-proxy and kubeconfig is welded to one node's IP, and replacing that node becomes a project instead of a routine `join` and `reset`.
 
@@ -24,4 +24,4 @@
 
 12. **Defrag etcd after a member sync.** The new member inherited 90% free pages: 396 MB became 16 MB, and backups shrank by the same factor.
 
-13. **"Running" is liveness, not function.** See [incident-flannel-route-loss.md](incident-flannel-route-loss.md): every pod Running, every node Ready, and the control plane cut off from the pod network for 11 hours.
+13. **"Running" is liveness, not function.** See [incident-flannel-route-loss.md](incident-flannel-route-loss.md): every pod Running, every node Ready, and the control plane cut off from the pod network.
